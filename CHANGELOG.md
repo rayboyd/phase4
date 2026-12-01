@@ -2,6 +2,12 @@
 
 All notable changes to Phase4 will be documented in this file.
 
+## 0.0.26
+
+### Chore
+
+- Packake updates ([fdfd520](https://github.com/rayboyd/phase4/commit/fdfd520b4e399079931aab9038511475bc2b21b2))
+
 ## 0.0.25
 
 ### Performance
