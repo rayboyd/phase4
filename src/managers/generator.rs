@@ -13,7 +13,7 @@ use crate::app::AppState;
 use crate::config::{TestSignal, CALIBRATION_FREQUENCY_CEILING_RATIO};
 use crate::managers::audio::Specs;
 use ringbuf::traits::Producer;
-use std::f32::consts::PI;
+use std::f64::consts::TAU;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
@@ -36,11 +36,11 @@ const CHUNK_MS: u32 = 10;
 fn fill_buffer(
     buffer: &mut [f32],
     mut phase: f32,
-    mut lfo_phase: f32,
+    mut lfo_phase: f64,
     signal: TestSignal,
     sample_rate: u32,
     channels: u16,
-) -> (f32, f32) {
+) -> (f32, f64) {
     let chunk_size = buffer.len();
     let sweep_ceiling = CALIBRATION_FREQUENCY_CEILING_RATIO * sample_rate as f32;
 
@@ -49,8 +49,9 @@ fn fill_buffer(
         let current_freq = match signal {
             TestSignal::Sweep(lfo_rate) => {
                 // A sine wave LFO that oscillates between 0.0 and 1.0.
-                let lfo_val = (lfo_phase * 2.0 * PI).sin() * 0.5 + 0.5;
-                lfo_phase = (lfo_phase + lfo_rate / sample_rate as f32) % 1.0;
+                let lfo_val = ((lfo_phase * TAU).sin() * 0.5 + 0.5) as f32;
+                // Slow sweeps can advance by less than one f32 unit at half a cycle.
+                lfo_phase = (lfo_phase + f64::from(lfo_rate) / f64::from(sample_rate)) % 1.0;
 
                 // Logarithmic sweep from 20 Hz up to just below Nyquist.
                 20.0 * (sweep_ceiling / 20.0f32).powf(lfo_val)
@@ -91,7 +92,7 @@ impl Generator {
             .name("generator".into())
             .spawn(move || {
                 let mut phase = 0.0f32;
-                let mut lfo_phase = 0.0f32;
+                let mut lfo_phase = 0.0f64;
 
                 let chunk_duration = Duration::from_millis(u64::from(CHUNK_MS));
                 let mut buffer = vec![0.0f32; specs.frame_aligned_samples_for_ms(CHUNK_MS)];
@@ -134,6 +135,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn slow_sweep_keeps_advancing_past_half_a_cycle() {
+        let rate = 0.001_f32;
+        let sample_rate = crate::config::CALIBRATION_SAMPLE_RATE_HZ;
+        let mut samples = [0.0; 441];
+        let (_, phase) = fill_buffer(
+            &mut samples,
+            0.0,
+            0.5,
+            TestSignal::Sweep(rate),
+            sample_rate,
+            1,
+        );
+        let expected = 0.5 + samples.len() as f64 * f64::from(rate) / f64::from(sample_rate);
+        assert!((phase - expected).abs() < 1e-12);
+    }
+
+    #[test]
     fn largest_finite_tone_frequency_keeps_generator_state_finite() {
         let mut buffer = [0.0; 2];
         let (phase, lfo_phase) = fill_buffer(
@@ -163,7 +181,7 @@ mod tests {
 
         let mut buffer = vec![0.0f32; chunk_size];
         let mut phase = 0.0f32;
-        let lfo_phase = 0.0f32;
+        let lfo_phase = 0.0f64;
 
         let mut total_crossings: usize = 0;
         let mut total_samples: usize = 0;
@@ -220,7 +238,7 @@ mod tests {
 
         let mut buffer = vec![0.0f32; chunk_size];
         let mut phase = 0.0f32;
-        let lfo_phase = 0.0f32;
+        let lfo_phase = 0.0f64;
         let mut peak = 0.0f32;
 
         for _ in 0..num_chunks {
@@ -265,7 +283,7 @@ mod tests {
 
         let mut buffer = vec![0.0f32; chunk_size];
         let mut phase = 0.0f32;
-        let mut lfo_phase = 0.0f32;
+        let mut lfo_phase = 0.0f64;
 
         // Track positive-going zero crossings across all chunks.
         let mut prev_sample = 0.0f32;
