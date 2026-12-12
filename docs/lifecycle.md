@@ -10,13 +10,13 @@ The analyser consumes queued audio in FIFO order. When the buffer is full, the c
 
 The analyser processes available whole frames in chunks of up to approximately 10 ms. When the buffer is empty, it sleeps for 1 ms before checking again, without adding signalling to the audio callback. The operating system may wake it later. Filter and envelope state persists across chunks. The all-channel callback publishes accepted slices together. Selected-channel capture publishes samples individually, and the analyser carries partial frames between reads.
 
-Raw and display payloads use watch channels that retain the latest snapshot rather than a queue of every analysis result. The mapper schedules display publication at 60 Hz and skips missed timer ticks. It can repeat the latest analysis values or skip intermediate analysis chunks. Neither output includes an audio timestamp or sequence number.
+Raw and display payloads use watch channels that retain the latest snapshot rather than a queue of every analysis result. Only WebSocket and OSC outputs start the mapper and allocate display payloads. The XPC service reads raw snapshots directly through its frame writer. The mapper schedules display publication at 60 Hz and skips missed timer ticks. It can repeat the latest analysis values or skip intermediate analysis chunks. Neither output includes an audio timestamp or sequence number.
 
 The allocation-free, lock-free requirement applies to the sample callback. Downstream watch channels use synchronisation. The analyser and mapper reuse payload storage, the WebSocket serialiser allocates shared JSON text, and OSC reuses the encoding buffer prepared during startup. Resource use depends on sample rate, selected channels and connected clients.
 
 Analysis and display publication run continuously after startup. The controller handles `Ctrl+C` to request shutdown. Under `--headless` there is no controller and no raw mode. The run blocks until SIGINT or SIGTERM arrives or stdin closes, and each requests the same drain. A hardware stream error stops the run and is reported as an error. See [docs/headless.md](headless.md).
 
-Worker handles and their shutdown metadata are stored in one private ordered collection. Startup registers the generator when present, then the analyser, mapper, MIDI input when present and each configured output. Shutdown drains that collection in registration order, preserving each worker's existing timeout and unparking behaviour. A repeated shutdown has no remaining handles to join.
+Worker handles and their shutdown metadata are stored in one private ordered collection. Startup registers the generator when present, then the analyser, mapper when needed, MIDI input when present and each configured output. Shutdown drains that collection in registration order, preserving each worker's existing timeout and unparking behaviour. A repeated shutdown has no remaining handles to join.
 
 ## Startup Lifecycle
 

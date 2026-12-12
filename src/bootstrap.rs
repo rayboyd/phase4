@@ -22,9 +22,7 @@ use crate::managers::{
     Generator, Input, Mapper, MidiInputSource, MidiListener, OscSender, Processor, Server, Specs,
 };
 use crate::worker::{WorkerKind, WorkerThreads};
-#[cfg(target_os = "macos")]
-use anyhow::Context;
-use anyhow::Result;
+use anyhow::{Context, Result};
 use cpal::traits::DeviceTrait;
 use std::net::SocketAddr;
 use std::sync::{atomic::Ordering, Arc};
@@ -84,7 +82,6 @@ pub(crate) fn bootstrap(config: &AppConfig) -> Result<Bootstrapped> {
     let state = Arc::new(AppState::new());
     let stream_state = Arc::clone(&state);
     let analyser_state = Arc::clone(&state);
-    let mapper_state = Arc::clone(&state);
     let generator_state = Arc::clone(&state);
     let mut input_device = Input::new();
 
@@ -122,7 +119,6 @@ pub(crate) fn bootstrap(config: &AppConfig) -> Result<Bootstrapped> {
         Input::create_audio_buffer_pair(analyser_specs, ANALYSE_BUFFER_MS);
     let display_channels = analyser_specs.channels as usize;
     let (raw_tx, raw_rx) = watch::channel(RawPayload::new(display_channels));
-    let (display_tx, display_rx) = watch::channel(DisplayPayload::new(display_channels));
 
     let mut workers = WorkerThreads::default();
     let generator_thread = spawn_audio_input(
@@ -145,20 +141,13 @@ pub(crate) fn bootstrap(config: &AppConfig) -> Result<Bootstrapped> {
         analyser.spawn(analyse_rx, raw_tx, analyser_specs, analyser_state),
     );
 
-    // The frame writer reads analysis snapshots directly, so it takes its own
-    // receiver before the mapper consumes this one.
-    #[cfg(target_os = "macos")]
-    let frame_raw_rx = raw_rx.clone();
-
-    workers.register(
-        WorkerKind::Mapper,
-        Mapper::spawn(
-            raw_rx,
-            display_tx,
-            display_channels,
-            mapper_state,
-            midi_enabled,
-        ),
+    let display_rx = spawn_mapper(
+        &config.outputs,
+        &raw_rx,
+        display_channels,
+        &state,
+        midi_enabled,
+        &mut workers,
     );
 
     if let Some(source) = midi_source {
@@ -171,9 +160,9 @@ pub(crate) fn bootstrap(config: &AppConfig) -> Result<Bootstrapped> {
     // Retain each output handle as it starts so a later output failure can
     // shut down every worker through the normal bounded join path.
     let sources = OutputSources {
-        display_rx: &display_rx,
+        display_rx: display_rx.as_ref(),
         #[cfg(target_os = "macos")]
-        raw_rx: &frame_raw_rx,
+        raw_rx: &raw_rx,
         display_channels,
         #[cfg(target_os = "macos")]
         sample_rate: analyser_specs.sample_rate,
@@ -199,10 +188,42 @@ pub(crate) fn bootstrap(config: &AppConfig) -> Result<Bootstrapped> {
     })
 }
 
+/// Only network outputs consume display snapshots. An XPC-only run needs
+/// neither a display buffer nor a timer to copy the analyser's frames.
+fn spawn_mapper(
+    outputs: &ConfigOutputs,
+    raw_rx: &watch::Receiver<RawPayload>,
+    channels: usize,
+    state: &Arc<AppState>,
+    midi_enabled: bool,
+    workers: &mut WorkerThreads,
+) -> Option<watch::Receiver<DisplayPayload>> {
+    if !outputs.iter().any(|output| {
+        matches!(
+            output,
+            OutputConfig::WebSocket { .. } | OutputConfig::Osc { .. }
+        )
+    }) {
+        return None;
+    }
+    let (tx, rx) = watch::channel(DisplayPayload::new(channels));
+    workers.register(
+        WorkerKind::Mapper,
+        Mapper::spawn(
+            raw_rx.clone(),
+            tx,
+            channels,
+            Arc::clone(state),
+            midi_enabled,
+        ),
+    );
+    Some(rx)
+}
+
 /// The pipeline handles and resolved facts every output transport spawns from.
 struct OutputSources<'a> {
     /// The mapper's 60 Hz display snapshots, for the network outputs.
-    display_rx: &'a watch::Receiver<DisplayPayload>,
+    display_rx: Option<&'a watch::Receiver<DisplayPayload>>,
 
     /// The analyser's snapshots, for the frame region.
     #[cfg(target_os = "macos")]
@@ -240,6 +261,12 @@ fn spawn_outputs(
     sources: &OutputSources<'_>,
     workers: &mut WorkerThreads,
 ) -> Result<Option<SocketAddr>> {
+    let display_receiver = || {
+        sources
+            .display_rx
+            .cloned()
+            .context("Network output requires a mapper")
+    };
     let mut ws_bound_addr = None;
 
     for output in outputs.iter() {
@@ -251,7 +278,7 @@ fn spawn_outputs(
             } => {
                 let server = Server::new(*addr, *no_browser_origin, *max_clients);
                 let (bound_addr, handle) =
-                    server.spawn(sources.display_rx.clone(), Arc::clone(sources.state))?;
+                    server.spawn(display_receiver()?, Arc::clone(sources.state))?;
                 log::info!("WebSocket server listening on ws://{bound_addr}");
                 ws_bound_addr = Some(bound_addr);
                 workers.register(WorkerKind::WebSocket, handle);
@@ -259,7 +286,7 @@ fn spawn_outputs(
             OutputConfig::Osc { addr } => {
                 let sender = OscSender::new(*addr);
                 let handle = sender.spawn(
-                    sources.display_rx.clone(),
+                    display_receiver()?,
                     sources.display_channels,
                     Arc::clone(sources.state),
                     sources.midi_enabled,
@@ -438,6 +465,27 @@ fn spawn_midi_input(source: MidiInputSource, state: Arc<AppState>) -> std::threa
 mod tests {
     use super::*;
     use crate::config::{ConfigInput, ConfigMidiInput, TestSignal};
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn frame_region_alone_needs_no_mapper_or_display_channel() {
+        let outputs = ConfigOutputs::new(vec![OutputConfig::FrameRegion(
+            crate::frames::FrameRegionSlot::new(),
+        )])
+        .unwrap();
+        let (_tx, rx) = watch::channel(RawPayload::new(2));
+        let mut workers = WorkerThreads::default();
+        assert!(spawn_mapper(
+            &outputs,
+            &rx,
+            2,
+            &Arc::new(AppState::new()),
+            true,
+            &mut workers
+        )
+        .is_none());
+        assert!(workers.is_empty());
+    }
 
     #[test]
     fn calibration_announcement_describes_fixed_tone() {
