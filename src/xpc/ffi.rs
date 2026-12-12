@@ -102,7 +102,6 @@ extern "C" {
     );
     pub(crate) fn xpc_int64_get_value(object: xpc_object_t) -> i64;
     pub(crate) fn xpc_double_get_value(object: xpc_object_t) -> f64;
-    #[cfg(test)]
     pub(crate) fn xpc_bool_get_value(object: xpc_object_t) -> bool;
     pub(crate) fn xpc_string_get_string_ptr(object: xpc_object_t) -> *const c_char;
     pub(crate) fn xpc_array_create(objects: *const xpc_object_t, count: usize) -> xpc_object_t;
@@ -310,7 +309,6 @@ impl<'a> DictionaryRef<'a> {
         Some(unsafe { xpc_double_get_value(value) })
     }
 
-    #[cfg(test)]
     pub(crate) fn get_bool(self, key: &CStr) -> Option<bool> {
         let value = self
             .get_value(key)

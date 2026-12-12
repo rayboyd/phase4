@@ -30,6 +30,7 @@ pub const KEY_KIND: &CStr = c"kind";
 pub const KEY_DEVICE_NAME: &CStr = c"device_name";
 pub const KEY_HZ: &CStr = c"hz";
 pub const KEY_RATE_HZ: &CStr = c"rate_hz";
+pub const KEY_STEP_TIMESTAMPS: &CStr = c"midi_step_timestamps";
 pub const KEY_MIDI: &CStr = c"midi";
 pub const KEY_BPM: &CStr = c"bpm";
 pub const KEY_CONFIG_YAML: &CStr = c"config_yaml";
@@ -72,6 +73,7 @@ pub struct StartRequest {
     pub source: Source,
     pub midi: Option<MidiRequest>,
     pub config_yaml: Option<String>,
+    pub step_timestamps: bool,
 }
 
 /// What to analyse.
@@ -183,6 +185,13 @@ fn parse_start(message: DictionaryRef<'_>) -> Result<StartRequest, LinkError> {
         source,
         midi,
         config_yaml,
+        step_timestamps: if message.contains(KEY_STEP_TIMESTAMPS) {
+            message
+                .get_bool(KEY_STEP_TIMESTAMPS)
+                .ok_or_else(|| invalid(KEY_STEP_TIMESTAMPS))?
+        } else {
+            false
+        },
     })
 }
 
@@ -312,7 +321,13 @@ pub(crate) fn to_app_config(
         None => {}
     }
 
-    resolve_with_outputs(&args, file, vec![OutputConfig::FrameRegion(slot.clone())])
+    resolve_with_outputs(
+        &args,
+        file,
+        vec![OutputConfig::FrameRegion(
+            slot.clone().with_step_timestamps(start.step_timestamps),
+        )],
+    )
 }
 
 #[cfg(test)]
@@ -373,6 +388,7 @@ mod tests {
         StartRequest {
             source,
             midi: None,
+            step_timestamps: false,
             config_yaml: None,
         }
     }
@@ -417,6 +433,7 @@ mod tests {
                 midi: Some(MidiRequest::Device {
                     name: MIDI_PORT.to_owned()
                 }),
+                step_timestamps: false,
                 config_yaml: Some("vocoder: {}".to_owned()),
             }))
         );
@@ -449,6 +466,7 @@ mod tests {
                 midi: Some(MidiRequest::TestClock {
                     bpm: CLOCK_BPM as f32
                 }),
+                step_timestamps: false,
                 config_yaml: None,
             }))
         );
@@ -624,6 +642,7 @@ mod tests {
                 midi: Some(MidiRequest::TestClock {
                     bpm: CLOCK_BPM as f32,
                 }),
+                step_timestamps: false,
                 config_yaml: Some(
                     "audio:\n  device_name_match: \"Other\"\nmidi:\n  device_name_match: \"Other\"\n"
                         .to_owned(),
@@ -649,6 +668,7 @@ mod tests {
             &StartRequest {
                 source: Source::TestTone { hz: TONE_HZ as f32 },
                 midi: None,
+                step_timestamps: false,
                 config_yaml: Some(
                     "network:\n  ws_addr: \"127.0.0.1:8889\"\n  osc_addr: \"127.0.0.1:7000\"\n"
                         .to_owned(),
@@ -669,6 +689,7 @@ mod tests {
                 &StartRequest {
                     source: Source::TestTone { hz: TONE_HZ as f32 },
                     midi: None,
+                    step_timestamps: false,
                     config_yaml: Some(text.to_owned()),
                 },
                 &FrameRegionSlot::new(),

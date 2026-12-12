@@ -8,9 +8,9 @@ use super::protocol::{
     EVENT_STOPPED, KEY_AUDIO_DEVICE, KEY_BAND_COUNT, KEY_BPM, KEY_CHANNELS, KEY_CODE,
     KEY_CONFIG_YAML, KEY_CONTRACT_VERSION, KEY_DEVICES, KEY_DEVICE_NAME, KEY_ENGINE_VERSION,
     KEY_ERROR, KEY_FRAMES, KEY_FRAME_BYTES, KEY_HZ, KEY_KIND, KEY_MIDI, KEY_NAME, KEY_OK,
-    KEY_REASON, KEY_SAMPLE_RATE, KEY_SOURCE, KEY_SUPPORTED, KEY_TYPE, KEY_VERSION, MIDI_TEST_CLOCK,
-    REASON_REQUESTED, SOURCE_DEVICE, SOURCE_TEST_TONE, TYPE_HELLO, TYPE_LIST_AUDIO_DEVICES,
-    TYPE_LIST_MIDI_DEVICES, TYPE_START, TYPE_STOP,
+    KEY_REASON, KEY_SAMPLE_RATE, KEY_SOURCE, KEY_STEP_TIMESTAMPS, KEY_SUPPORTED, KEY_TYPE,
+    KEY_VERSION, MIDI_TEST_CLOCK, REASON_REQUESTED, SOURCE_DEVICE, SOURCE_TEST_TONE, TYPE_HELLO,
+    TYPE_LIST_AUDIO_DEVICES, TYPE_LIST_MIDI_DEVICES, TYPE_START, TYPE_STOP,
 };
 use super::service::Service;
 use super::CONTRACT_VERSION;
@@ -350,6 +350,11 @@ fn stop_while_idle_replies_ok_and_sends_no_event() {
 
 #[test]
 fn a_test_clock_reaches_the_frame() {
+    check_clock_frame(false);
+    check_clock_frame(true);
+}
+
+fn check_clock_frame(step_timestamps: bool) {
     let harness = Harness::new();
     let mut clock = DictionaryBuilder::new();
     clock
@@ -357,6 +362,9 @@ fn a_test_clock_reaches_the_frame() {
         .set_f64(KEY_BPM, CLOCK_BPM);
     let mut start = tone_start();
     start.set_value(KEY_MIDI, &clock.into_owned());
+    if step_timestamps {
+        start.set_bool(KEY_STEP_TIMESTAMPS, true);
+    }
 
     let reply = harness.request(start);
     assert_ok(&reply);
@@ -369,6 +377,8 @@ fn a_test_clock_reaches_the_frame() {
     let frame = mapped
         .wait_for(MIDI_TIMEOUT, |frame| frame.midi.steps > 0)
         .expect("MIDI steps reach the frame within 1 second");
+    assert_eq!(frame.midi.step_ns > 0, step_timestamps);
+    assert!(frame.midi.step_ns <= frame.published_ns);
     assert!(frame.midi.transport_count >= 1);
     assert_eq!(frame.midi.transport_last, MIDI_TRANSPORT_START);
 }

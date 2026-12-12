@@ -42,6 +42,8 @@ pub const OFFSET_MIDI_FLAGS: usize = 36;
 pub const OFFSET_MIDI_STEPS: usize = 40;
 pub const OFFSET_MIDI_TRANSPORT_COUNT: usize = 44;
 pub const OFFSET_MIDI_TRANSPORT_LAST: usize = 48;
+/// An aligned word in the reserved tail of the version 1 header.
+pub const OFFSET_MIDI_STEP_NS: usize = 56;
 
 /// The peak's offset within a channel record.
 const RECORD_PEAK_OFFSET: usize = 0;
@@ -67,6 +69,9 @@ extern "C" {
 pub struct FrameMidi {
     /// MIDI 1/16 note steps since the last Start, wrapping at 2^32.
     pub steps: u32,
+
+    /// Host uptime in nanoseconds at the last complete step. Zero means unavailable.
+    pub step_ns: u64,
 
     /// Start, Stop and Continue events received, wrapping at 2^32.
     pub transport_count: u32,
@@ -274,6 +279,7 @@ impl FrameRegion {
 
             word64(base, OFFSET_PUBLISHED_NS).store(published_ns, Ordering::Relaxed);
             word32(base, OFFSET_MIDI_STEPS).store(midi.steps, Ordering::Relaxed);
+            word64(base, OFFSET_MIDI_STEP_NS).store(midi.step_ns, Ordering::Relaxed);
             word32(base, OFFSET_MIDI_TRANSPORT_COUNT)
                 .store(midi.transport_count, Ordering::Relaxed);
             word32(base, OFFSET_MIDI_TRANSPORT_LAST).store(midi.transport_last, Ordering::Relaxed);
@@ -372,6 +378,7 @@ pub unsafe fn read_frame(base: *const u8, len: usize) -> Option<Frame> {
         let published_ns = word64(base, OFFSET_PUBLISHED_NS).load(Ordering::Relaxed);
         let midi = FrameMidi {
             steps: word32(base, OFFSET_MIDI_STEPS).load(Ordering::Relaxed),
+            step_ns: word64(base, OFFSET_MIDI_STEP_NS).load(Ordering::Relaxed),
             transport_count: word32(base, OFFSET_MIDI_TRANSPORT_COUNT).load(Ordering::Relaxed),
             transport_last: word32(base, OFFSET_MIDI_TRANSPORT_LAST).load(Ordering::Relaxed),
         };
@@ -403,11 +410,14 @@ pub unsafe fn read_frame(base: *const u8, len: usize) -> Option<Frame> {
 /// Carries a frame region from bootstrap, which creates it once the channel
 /// count and sample rate are known, to the owner that shares it.
 #[derive(Debug, Clone, Default)]
-pub struct FrameRegionSlot(Arc<OnceLock<Arc<FrameRegion>>>);
+pub struct FrameRegionSlot {
+    region: Arc<OnceLock<Arc<FrameRegion>>>,
+    pub(crate) step_timestamps: bool,
+}
 
 impl PartialEq for FrameRegionSlot {
     fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
+        Arc::ptr_eq(&self.region, &other.region) && self.step_timestamps == other.step_timestamps
     }
 }
 
@@ -417,16 +427,23 @@ impl FrameRegionSlot {
         Self::default()
     }
 
+    /// Requests the optional step time. Older clients leave the reserved bytes zero.
+    #[must_use]
+    pub fn with_step_timestamps(mut self, enabled: bool) -> Self {
+        self.step_timestamps = enabled;
+        self
+    }
+
     /// The region bootstrap created, or `None` before bootstrap has run.
     #[must_use]
     pub fn region(&self) -> Option<Arc<FrameRegion>> {
-        self.0.get().cloned()
+        self.region.get().cloned()
     }
 
     /// Stores the region. Returns `false` and leaves the first region in
     /// place when the slot is already filled.
     pub(crate) fn fill(&self, region: Arc<FrameRegion>) -> bool {
-        self.0.set(region).is_ok()
+        self.region.set(region).is_ok()
     }
 }
 
@@ -450,6 +467,7 @@ mod tests {
     fn midi(value: u32) -> FrameMidi {
         FrameMidi {
             steps: value,
+            step_ns: u64::from(value) << 32,
             transport_count: value,
             transport_last: value,
         }
@@ -473,8 +491,9 @@ mod tests {
                 OFFSET_MIDI_STEPS,
                 OFFSET_MIDI_TRANSPORT_COUNT,
                 OFFSET_MIDI_TRANSPORT_LAST,
+                OFFSET_MIDI_STEP_NS,
             ],
-            [0, 4, 8, 16, 24, 28, 32, 36, 40, 44, 48]
+            [0, 4, 8, 16, 24, 28, 32, 36, 40, 44, 48, 56]
         );
     }
 
@@ -533,6 +552,7 @@ mod tests {
         let channels = [first, level(0.125)];
         let frame_midi = FrameMidi {
             steps: 12,
+            step_ns: 41,
             transport_count: 3,
             transport_last: 1,
         };

@@ -39,6 +39,9 @@ pub(crate) struct MidiDeviceInfo {
 /// MIDI listener thread priority. Set lower than analyser.
 const MIDI_THREAD_PRIORITY: u8 = 20;
 
+/// `CoreMIDI` packet host times are reported by midir in microseconds.
+const NANOSECONDS_PER_MICROSECOND: u64 = 1_000;
+
 /// Longest sleep between shutdown checks in the synthetic clock loop.
 const MIDI_POLL_INTERVAL_MS: u64 = 10;
 
@@ -77,6 +80,11 @@ fn observe_published_midi_start(state: &AppState) {
     });
 }
 
+#[cfg(test)]
+fn record_byte(byte: u8, state: &AppState, ticks_since_step: &mut u8) {
+    record_byte_at(byte, state, ticks_since_step, 0);
+}
+
 /// Matches a single raw MIDI status byte against the four Real-Time codes
 /// phase4 cares about. Start, Stop, and Continue update `AppState` directly.
 /// Clock ticks accumulate privately in `ticks_since_step` and are only
@@ -84,10 +92,30 @@ fn observe_published_midi_start(state: &AppState) {
 /// what phase4 exposes is a step count computed against the real MIDI clock.
 /// This count is absolute since the latest Start event, and the mapper never
 /// clears it. All other bytes are ignored.
-fn record_byte(byte: u8, state: &AppState, ticks_since_step: &mut u8) {
+fn record_byte_at(byte: u8, state: &AppState, ticks_since_step: &mut u8, timestamp_ns: u64) {
+    match byte {
+        MIDI_STATUS_TIMING_CLOCK => {
+            *ticks_since_step += 1;
+            if *ticks_since_step < MIDI_CLOCK_TICKS_PER_STEP {
+                return;
+            }
+            *ticks_since_step = 0;
+        }
+        MIDI_STATUS_START => *ticks_since_step = 0,
+        MIDI_STATUS_STOP | MIDI_STATUS_CONTINUE => {}
+        _ => return,
+    }
+
+    // One producer per run. Bracket only changes visible to the frame writer,
+    // so it can never pair a new step with the preceding step's timestamp.
+    #[cfg(target_os = "macos")]
+    state.midi_sequence.fetch_add(1, Ordering::AcqRel);
+    #[cfg(not(target_os = "macos"))]
+    let _ = timestamp_ns;
     match byte {
         MIDI_STATUS_START => {
-            *ticks_since_step = 0;
+            #[cfg(target_os = "macos")]
+            state.midi_step_ns.store(0, Ordering::Relaxed);
             state.midi_steps.store(0, Ordering::Release);
             record_transport(state, MIDI_TRANSPORT_START);
             #[cfg(test)]
@@ -96,14 +124,14 @@ fn record_byte(byte: u8, state: &AppState, ticks_since_step: &mut u8) {
         MIDI_STATUS_STOP => record_transport(state, MIDI_TRANSPORT_STOP),
         MIDI_STATUS_CONTINUE => record_transport(state, MIDI_TRANSPORT_CONTINUE),
         MIDI_STATUS_TIMING_CLOCK => {
-            *ticks_since_step += 1;
-            if *ticks_since_step >= MIDI_CLOCK_TICKS_PER_STEP {
-                *ticks_since_step = 0;
-                state.midi_steps.fetch_add(1, Ordering::AcqRel);
-            }
+            #[cfg(target_os = "macos")]
+            state.midi_step_ns.store(timestamp_ns, Ordering::Relaxed);
+            state.midi_steps.fetch_add(1, Ordering::AcqRel);
         }
-        _ => {}
+        _ => unreachable!("only transport events and complete steps reach publication"),
     }
+    #[cfg(target_os = "macos")]
+    state.midi_sequence.fetch_add(1, Ordering::Release);
 }
 
 /// Records one transport event. The mapper reads and clears
@@ -261,9 +289,12 @@ pub(crate) fn connect_midi_device(
         .connect(
             &port,
             "phase4-midi-in",
-            move |_timestamp_us, bytes, ticks_since_step: &mut u8| {
+            move |timestamp_us, bytes, ticks_since_step: &mut u8| {
+                let timestamp_ns = timestamp_us
+                    .checked_mul(NANOSECONDS_PER_MICROSECOND)
+                    .unwrap_or(0);
                 for &byte in bytes {
-                    record_byte(byte, &callback_state, ticks_since_step);
+                    record_byte_at(byte, &callback_state, ticks_since_step, timestamp_ns);
                 }
             },
             0u8,
@@ -307,13 +338,26 @@ fn run_synthetic_clock(tick_interval: Duration, state: &Arc<AppState>) {
     let mut ticks_since_step: u8 = 0;
 
     // A synthetic clock is always running the instant it starts.
-    record_byte(MIDI_STATUS_START, state, &mut ticks_since_step);
+    record_byte_at(MIDI_STATUS_START, state, &mut ticks_since_step, 0);
 
-    let mut next_tick = Instant::now() + tick_interval;
+    // Timestamp scheduled ticks, independent of the wake-up delay of this thread.
+    let start = Instant::now();
+    #[cfg(target_os = "macos")]
+    let start_ns = crate::frames::uptime_raw_ns();
+    let mut next_tick = start + tick_interval;
     while state.keep_running.load(Ordering::Acquire) {
         let now = Instant::now();
         if now >= next_tick {
-            record_byte(MIDI_STATUS_TIMING_CLOCK, state, &mut ticks_since_step);
+            #[cfg(target_os = "macos")]
+            let timestamp_ns = start_ns.saturating_add((next_tick - start).as_nanos() as u64);
+            #[cfg(not(target_os = "macos"))]
+            let timestamp_ns = 0;
+            record_byte_at(
+                MIDI_STATUS_TIMING_CLOCK,
+                state,
+                &mut ticks_since_step,
+                timestamp_ns,
+            );
             next_tick += tick_interval;
         }
         let sleep_for = next_tick
@@ -391,6 +435,9 @@ mod tests {
             );
         }
 
+        // midir truncates packet times to whole microseconds.
+        let earliest_step_ns =
+            crate::frames::uptime_raw_ns().saturating_sub(NANOSECONDS_PER_MICROSECOND);
         for _ in 0..MIDI_CLOCK_TICKS_PER_STEP {
             producer
                 .send(&[MIDI_STATUS_TIMING_CLOCK])
@@ -401,6 +448,8 @@ mod tests {
             thread::sleep(DELIVERY_POLL_INTERVAL);
         }
         assert_eq!(state.midi_steps.load(Ordering::Acquire), 1);
+        let step_ns = state.midi_step_ns.load(Ordering::Acquire);
+        assert!((earliest_step_ns..=crate::frames::uptime_raw_ns()).contains(&step_ns));
         assert_eq!(state.midi_transport_count.load(Ordering::Acquire), 3);
         assert_eq!(
             state.midi_transport_latest.load(Ordering::Acquire),
@@ -477,6 +526,37 @@ mod tests {
             Some(EXACT_MATCH),
             "an exact MIDI device name must take precedence over an earlier substring match"
         );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn step_time_tracks_the_completing_tick_and_resets_only_on_start() {
+        let state = AppState::new();
+        let mut ticks = 0;
+        for tick in 1..=MIDI_CLOCK_TICKS_PER_STEP + 1 {
+            record_byte_at(
+                MIDI_STATUS_TIMING_CLOCK,
+                &state,
+                &mut ticks,
+                u64::from(tick),
+            );
+            let expected = if tick < MIDI_CLOCK_TICKS_PER_STEP {
+                0
+            } else {
+                u64::from(MIDI_CLOCK_TICKS_PER_STEP)
+            };
+            assert_eq!(state.midi_step_ns.load(Ordering::Acquire), expected);
+        }
+        for byte in [MIDI_STATUS_STOP, MIDI_STATUS_CONTINUE] {
+            record_byte(byte, &state, &mut ticks);
+            assert_eq!(
+                state.midi_step_ns.load(Ordering::Acquire),
+                u64::from(MIDI_CLOCK_TICKS_PER_STEP)
+            );
+        }
+        record_byte(MIDI_STATUS_START, &state, &mut ticks);
+        assert_eq!(state.midi_step_ns.load(Ordering::Acquire), 0);
+        assert_eq!(state.midi_sequence.load(Ordering::Acquire) % 2, 0);
     }
 
     #[test]

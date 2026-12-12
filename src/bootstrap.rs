@@ -307,8 +307,12 @@ fn spawn_outputs(
                 if !slot.fill(Arc::clone(&region)) {
                     anyhow::bail!("The frame region slot was already filled");
                 }
-                let handle =
-                    FrameWriter::spawn(sources.raw_rx.clone(), region, Arc::clone(sources.state));
+                let handle = FrameWriter::spawn(
+                    sources.raw_rx.clone(),
+                    region,
+                    Arc::clone(sources.state),
+                    slot.step_timestamps,
+                );
                 log::info!(
                     "Frame region publishing {} channels",
                     sources.display_channels

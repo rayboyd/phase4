@@ -101,6 +101,7 @@ Starts analysis. It is valid only while the engine is idle, and replies `Already
 | --- | --- | --- |
 | `source` | dictionary | What to analyse, described below |
 | `midi` | dictionary, optional | MIDI input, described below. Left out means no MIDI |
+| `midi_step_timestamps` | bool, optional | Request the latest completed MIDI step time in the frame header. Defaults to false. Older engines ignore this field. |
 | `config_yaml` | string, optional | The full text of the tuning config. Left out means Phase4's defaults |
 
 The `source` dictionary has a `kind` and the fields for that kind.
@@ -172,12 +173,15 @@ All values are little endian. Floats are IEEE 754 binary32. Offsets are in bytes
 | 40 | u32 | `midi_steps`, MIDI 1/16 note steps since the last Start, wrapping at 2^32 | Every frame |
 | 44 | u32 | `midi_transport_count`, which goes up by one for every Start, Stop or Continue received, wrapping at 2^32 | Every frame |
 | 48 | u32 | `midi_transport_last`, `0` for none, `1` Start, `2` Stop, `3` Continue | Every frame |
-| 52 | 12 bytes | Reserved, zero | Once |
+| 52 | 4 bytes | Reserved, zero | Once |
+| 56 | u64 | `midi_step_ns`, host uptime in nanoseconds at the tick completing `midi_steps`, or zero when unavailable | Every frame |
 | 64 | channel records | One record per analysed channel, in the order of the `start` reply's `channels` | Every frame |
 
 Each channel record is 132 bytes: `peak` as an f32 at its offset 0, then `bins` as 32 f32 values from low to high frequency. Channel `i` starts at `64 + i * 132`. `frame_bytes` is `64 + channel_count * 132`, and the region is that size rounded up to a whole number of pages.
 
 Fields marked Once are written before the region is sent and never change.
+
+The step time uses the same clock as `published_ns`. It comes from the CoreMIDI packet or the scheduled test clock tick. Start clears it until the sixth tick. Stop and Continue leave it alone. Readers use the time only when the step count changes. A zero time means the reader falls back to frame publication times. Clients that omit the request keep the original 12 zero bytes at offset 52. Both versions use the same region size and sequence lock.
 
 ### Publication
 

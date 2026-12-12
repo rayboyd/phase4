@@ -56,6 +56,14 @@ pub struct AppState {
     /// overflow, and continues if clock ticks arrive while transport is stopped.
     pub midi_steps: AtomicU32,
 
+    /// Host time of the tick that completed the latest step, or zero before one arrives.
+    #[cfg(target_os = "macos")]
+    pub midi_step_ns: std::sync::atomic::AtomicU64,
+
+    /// The sole MIDI producer marks this odd while updating a frame's MIDI fields.
+    #[cfg(target_os = "macos")]
+    pub midi_sequence: AtomicU32,
+
     /// Start, Stop and Continue events received, wrapping on overflow. Written
     /// by the MIDI callback or synthetic clock and never cleared.
     pub midi_transport_count: AtomicU32,
@@ -76,6 +84,10 @@ impl Default for AppState {
             keep_running: AtomicBool::new(true),
             midi_last_transport: AtomicU8::new(MIDI_TRANSPORT_NONE),
             midi_steps: AtomicU32::new(0),
+            #[cfg(target_os = "macos")]
+            midi_step_ns: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(target_os = "macos")]
+            midi_sequence: AtomicU32::new(0),
             midi_transport_count: AtomicU32::new(0),
             midi_transport_latest: AtomicU8::new(MIDI_TRANSPORT_NONE),
             hardware_stream_error: Mutex::new(None),
