@@ -42,7 +42,7 @@ fn interleaved_peak(buffer: &[f32], channel: usize, channels: usize) -> f32 {
     let mut i = channel;
     while i < buffer.len() {
         let abs_s = buffer[i].abs();
-        if abs_s > peak {
+        if abs_s > peak && abs_s.is_finite() {
             peak = abs_s;
         }
         i += channels;
@@ -387,7 +387,15 @@ mod tests {
         assert_eq!(state.transfer_buffer.len(), 442);
     }
 
-    // In a mono buffer every sample belongs to channel 0.
+    #[test]
+    #[allow(clippy::float_cmp)]
+    fn peak_ignores_non_finite_samples_and_preserves_other_channels() {
+        let buffer = [f32::INFINITY, 0.5, 0.25, f32::NAN, f32::NEG_INFINITY, 0.125];
+        assert_eq!(interleaved_peak(&buffer, 0, 2), 0.25);
+        assert_eq!(interleaved_peak(&buffer, 1, 2), 0.5);
+        assert_eq!(interleaved_peak(&buffer[..1], 0, 1), 0.0);
+    }
+
     #[test]
     #[allow(clippy::float_cmp)]
     fn peak_mono() {
