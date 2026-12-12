@@ -241,6 +241,7 @@ async fn idle_tcp_client_is_closed_after_handshake_timeout() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn client_control_frames_are_serviced_without_display_updates() {
+    const MAX_CONTROL_PAYLOAD_BYTES: usize = 125;
     const CONTROL_FRAME_TIMEOUT: Duration = Duration::from_millis(250);
     const RECONNECT_ATTEMPTS: usize = 50;
     const RECONNECT_RETRY_DELAY: Duration = Duration::from_millis(10);
@@ -258,7 +259,7 @@ async fn client_control_frames_are_serviced_without_display_updates() {
     let mut first_client = connect_client(address).await;
     expect_text_payload(&mut first_client, &initial_display, "initial snapshot").await;
 
-    let ping_payload = b"phase4-control-frame".to_vec();
+    let ping_payload = vec![0x55; MAX_CONTROL_PAYLOAD_BYTES];
     first_client
         .send(Message::Ping(ping_payload.clone().into()))
         .await

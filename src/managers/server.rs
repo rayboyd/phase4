@@ -58,6 +58,9 @@ const CLIENT_SHUTDOWN_TIMEOUT_MS: u64 = 500;
 /// is rejected without restricting valid Ping, Pong, or Close frames.
 const MAX_INBOUND_FRAME_BYTES: usize = 125;
 
+/// Read ahead for small control frames. The frame limit is enforced separately.
+const CLIENT_READ_BUFFER_BYTES: usize = 512;
+
 /// Close reason returned when a client violates the outbound-only application
 /// protocol by sending a Text or Binary message.
 const INBOUND_APPLICATION_MESSAGE_CLOSE_REASON: &str =
@@ -521,6 +524,7 @@ impl Server {
                 },
                 Some(
                     WebSocketConfig::default()
+                        .read_buffer_size(CLIENT_READ_BUFFER_BYTES)
                         .max_message_size(Some(MAX_INBOUND_FRAME_BYTES))
                         .max_frame_size(Some(MAX_INBOUND_FRAME_BYTES)),
                 ),
