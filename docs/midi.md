@@ -22,7 +22,7 @@ Pass `--midi-device` with a device name, or `--test-midi-clock` with a tempo in 
 
 The synthetic clock tempo must be finite and positive, and its MIDI tick interval must be representable and non-zero. A real MIDI device is opened during startup, if the selected device disappears or cannot be opened, Phase4 exits before starting any workers. Under `--headless` the error event carries `MidiUnavailable`, `MidiNoMatch` or `MidiConnectFailed`, see [Headless](headless.md#error).
 
-MIDI input supplies transport events and a count derived from clock ticks. Notes, velocity, controller messages and song-position messages are not forwarded. Audio and MIDI are sampled independently, and the output contains no shared sample timestamp.
+MIDI input supplies transport events and a count derived from clock ticks. Notes, velocity, controller messages and song-position messages are not forwarded. Audio and MIDI are sampled independently. WebSocket and OSC carry no MIDI step timestamps.
 
 SysEx is unsupported and is filtered by the MIDI backend before message assembly. Ordinary Clock, Start, Stop and Continue messages remain enabled. On macOS, real-time bytes embedded in SysEx packets are discarded with those packets. Sources must send transport and clock messages outside SysEx.
 
@@ -34,6 +34,12 @@ midi:
 ```
 
 `--test-midi-clock` stays CLI-only. It overrides a MIDI device configured in YAML and begins with a synthetic Start event. It does not replace audio input, so an audio device or audio calibration signal is still required.
+
+## XPC Step Timing
+
+On macOS, XPC clients can set `midi_step_timestamps` to `true` in the [start request](xpc.md#start). When `midi_steps` advances, use `midi_step_ns` to time the step. It records the sixth clock tick that completed the sixteenth note, so delays in publishing the audio frame do not affect the measured tempo.
+
+Older engines ignore the request. If `midi_step_ns` is zero, use the frame publication time (`published_ns`) as a fallback. Clients that omit the request keep the original [version 1 frame layout](xpc.md#frame-region) with the reserved bytes set to zero.
 
 ## WebSocket Schema
 

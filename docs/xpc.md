@@ -186,7 +186,8 @@ The step time uses the same clock as `published_ns`. It comes from the CoreMIDI 
 ### Publication
 
 - The frame writer publishes a frame for every analysis snapshot, about every 10 ms. It reads the analyser's snapshots directly and does not resample to the mapper's 60 Hz display rate.
-- The MIDI fields hold the latest MIDI state at the moment of publication. `midi_steps` and `midi_transport_count` are running totals, so a client that skips frames loses no steps and can tell how many transport events it missed. Only the kind of the most recent event is kept. The mapper's read-and-clear of the transport event for the network outputs does not affect them.
+- The frame writer reads the step count, step time and transport state together. If MIDI updates overlap all three read attempts, the writer publishes the new audio with the previous consistent MIDI state. Before the first successful read, these fields are zero.
+- `midi_steps` counts steps since the last Start. `midi_transport_count` counts transport events since the run began. A client that skips frames can use the counts to track progress, but only the most recent transport event's kind is kept. The network mapper can clear its pending event without affecting these fields.
 - The engine never publishes a snapshot containing a non-finite peak or bin. It skips that snapshot and logs the first skip of a run.
 
 ### Sequence

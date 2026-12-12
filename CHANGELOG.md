@@ -2,6 +2,22 @@
 
 All notable changes to Phase4 will be documented in this file.
 
+## 0.0.27
+
+### Bug Fixes
+
+- Ignore non-finite samples when measuring each channel's peak ([a8d9b5e](https://github.com/rayboyd/phase4/commit/a8d9b5e2408d4789e713d81dd36dc0d6937edb39))
+- Prevent very slow calibration sweeps from stalling halfway through a cycle ([aaa1662](https://github.com/rayboyd/phase4/commit/aaa1662e28fb501154898774a1ab35f54092379b))
+
+### Features
+
+- Let macOS XPC clients request MIDI step timestamps to measure tempo independently of audio frame timing ([c82e198](https://github.com/rayboyd/phase4/commit/c82e1985efaa1c041d07f0f516fc2f3d4db29d41))
+
+### Performance
+
+- Skip the display mapper and its buffers when XPC is the only output ([86f72ee](https://github.com/rayboyd/phase4/commit/86f72ee6ab66ad8959b955a9c55a0cb4a535624f))
+- Reduce the WebSocket read buffer to 512 bytes per client ([0883c64](https://github.com/rayboyd/phase4/commit/0883c6463a51401bb45c9a10fb6594f708df08ba))
+
 ## 0.0.26
 
 ### Chore
