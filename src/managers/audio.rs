@@ -20,7 +20,7 @@ use anyhow::{Context, Result};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::SampleFormat;
 use ringbuf::traits::{Producer, Split};
-use std::sync::Arc;
+use std::sync::{atomic::Ordering, Arc};
 
 /// Typed device-resolution failures with user-facing messages.
 ///
@@ -201,6 +201,20 @@ impl<P: Producer<Item = f32>> StreamSink<P> {
             }
         }
     }
+}
+
+/// Handles an error the audio backend reports for a running stream.
+///
+/// An overload is one late buffer and the stream carries on, so it is only
+/// counted. macOS reports it on the realtime thread, where nothing may
+/// allocate, log or lock. Any other error ends the run.
+fn handle_stream_error(state: &AppState, error: &cpal::Error) {
+    if error.kind() == cpal::ErrorKind::Xrun {
+        state.audio_overloads.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    log::error!("Hardware Stream Error: {error}");
+    state.fail_hardware_stream(error.to_string());
 }
 
 /// Owns the active input stream, if one has been started.
@@ -457,12 +471,7 @@ impl Input {
             move |data: &[f32], _| {
                 let _ = analyse.push(data, hw_channels);
             },
-            // The error callback is not the realtime data callback, so
-            // allocating the message here is permitted.
-            move |err| {
-                log::error!("Hardware Stream Error: {err}");
-                error_state.fail_hardware_stream(err.to_string());
-            },
+            move |error| handle_stream_error(&error_state, &error),
             None,
         )?;
 
@@ -477,6 +486,30 @@ impl Input {
 mod tests {
     use super::*;
     use ringbuf::traits::{Consumer, Observer};
+
+    // A busy Mac overloads now and then, and each one used to end the run.
+    #[test]
+    fn overload_is_counted_and_the_run_carries_on() {
+        let state = AppState::new();
+        handle_stream_error(&state, &cpal::ErrorKind::Xrun.into());
+        handle_stream_error(&state, &cpal::ErrorKind::Xrun.into());
+        assert!(state.keep_running.load(Ordering::Acquire));
+        assert_eq!(state.audio_overloads.load(Ordering::Relaxed), 2);
+        assert_eq!(state.take_hardware_stream_error(), None);
+    }
+
+    #[test]
+    fn lost_device_ends_the_run() {
+        for kind in [
+            cpal::ErrorKind::DeviceNotAvailable,
+            cpal::ErrorKind::StreamInvalidated,
+        ] {
+            let state = AppState::new();
+            handle_stream_error(&state, &kind.into());
+            assert!(!state.keep_running.load(Ordering::Acquire));
+            assert!(state.take_hardware_stream_error().is_some());
+        }
+    }
 
     fn make_ring(capacity: usize) -> (ringbuf::HeapProd<f32>, ringbuf::HeapCons<f32>) {
         ringbuf::HeapRb::<f32>::new(capacity).split()

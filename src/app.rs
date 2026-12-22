@@ -76,6 +76,11 @@ pub struct AppState {
     /// callback before it clears `keep_running`, and read by the headless loop.
     /// This is the one mutex on `AppState`, and no realtime path takes it.
     pub hardware_stream_error: Mutex<Option<String>>,
+
+    /// Audio overloads the system reported during the run, wrapping on overflow.
+    /// Written on the realtime thread, so it is only counted there and logged at
+    /// shutdown.
+    pub audio_overloads: AtomicU32,
 }
 
 impl Default for AppState {
@@ -91,6 +96,7 @@ impl Default for AppState {
             midi_transport_count: AtomicU32::new(0),
             midi_transport_latest: AtomicU8::new(MIDI_TRANSPORT_NONE),
             hardware_stream_error: Mutex::new(None),
+            audio_overloads: AtomicU32::new(0),
         }
     }
 }
@@ -346,6 +352,10 @@ impl App {
 
         self.input_device.take();
         log::info!("- Device shutdown complete");
+        let overloads = self.state.audio_overloads.load(Ordering::Relaxed);
+        if overloads > 0 {
+            log::warn!("The system reported {overloads} audio overloads during the run");
+        }
 
         // Signal every worker before waiting on any of them.
         self.state.keep_running.store(false, Ordering::Release);

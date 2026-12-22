@@ -2,7 +2,7 @@
 
 ## Buffering and Delivery
 
-The audio sample callback copies selected `f32` samples into a preallocated SPSC ring buffer. It performs no Phase4 heap allocation, logging or waiting for the analyser. The stream error callback is separate and can log. The host audio backend remains outside this callback-level guarantee.
+The audio sample callback copies selected `f32` samples into a preallocated SPSC ring buffer. It performs no Phase4 heap allocation, logging or waiting for the analyser. The stream error callback is separate. It only counts an audio overload, which the system can report on the realtime thread, and logs any other error. The host audio backend remains outside this callback-level guarantee.
 
 Buffer capacity is calculated from 500 ms of audio at the resolved sample rate and analysed channel count, then rounded up to a power of two. At 48 kHz stereo this gives 65,536 samples, or 256 KiB of sample storage and approximately 683 ms of capacity. That is backlog headroom, not an imposed delay or a guarantee that the backend always meets its deadlines. Capacity stays fixed during capture. Power-of-two rounding does not establish bitmask wrapping in the locked `ringbuf` implementation.
 
@@ -14,7 +14,7 @@ Raw and display payloads use watch channels that retain the latest snapshot rath
 
 The allocation-free, lock-free requirement applies to the sample callback. Downstream watch channels use synchronisation. The analyser and mapper reuse payload storage, the WebSocket serialiser allocates shared JSON text, and OSC reuses the encoding buffer prepared during startup. Resource use depends on sample rate, selected channels and connected clients.
 
-Analysis and display publication run continuously after startup. The controller handles `Ctrl+C` to request shutdown. Under `--headless` there is no controller and no raw mode. The run blocks until SIGINT or SIGTERM arrives or stdin closes, and each requests the same drain. A hardware stream error stops the run and is reported as an error. See [docs/headless.md](headless.md).
+Analysis and display publication run continuously after startup. The controller handles `Ctrl+C` to request shutdown. Under `--headless` there is no controller and no raw mode. The run blocks until SIGINT or SIGTERM arrives or stdin closes, and each requests the same drain. A hardware stream error stops the run and is reported as an error. An audio overload does not stop the run. Overloads are counted and logged at shutdown. See [docs/headless.md](headless.md).
 
 Worker handles and their shutdown metadata are stored in one private ordered collection. Startup registers the generator when present, then the analyser, mapper when needed, MIDI input when present and each configured output. Shutdown drains that collection in registration order, preserving each worker's existing timeout and unparking behaviour. A repeated shutdown has no remaining handles to join.
 
