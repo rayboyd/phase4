@@ -9,7 +9,8 @@
 //! flag and MIDI atomics used by the controller and worker threads. Shutdown
 //! drops the input stream, clears the flag, then joins each worker with a
 //! grace period so one stalled worker cannot hang the main thread. The
-//! stream drop itself runs inside the device driver and has no timeout.
+//! stream is released once its callback has gone quiet, and that wait is
+//! bounded. The release itself runs inside the device driver and has no timeout.
 
 use crate::bootstrap::bootstrap;
 use crate::config::AppConfig;

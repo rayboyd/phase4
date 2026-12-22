@@ -20,7 +20,25 @@ use anyhow::{Context, Result};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::SampleFormat;
 use ringbuf::traits::{Producer, Split};
-use std::sync::{atomic::Ordering, Arc};
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Arc,
+};
+use std::time::{Duration, Instant};
+
+/// How long the stream callback must stay quiet before a stopped stream is
+/// released. One late callback has arrived 10 ms after the stop returned.
+const QUIET_PERIOD: Duration = Duration::from_millis(100);
+
+/// The quiet period also covers this many hardware buffers, so a large buffer
+/// cannot make a running stream look quiet.
+const QUIET_BUFFERS: u32 = 4;
+
+/// How much longer than the quiet period a stop waits for the callback.
+const QUIET_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// How often a stop checks whether the callback has run.
+const QUIET_POLL_INTERVAL: Duration = Duration::from_millis(5);
 
 /// Typed device-resolution failures with user-facing messages.
 ///
@@ -203,6 +221,88 @@ impl<P: Producer<Item = f32>> StreamSink<P> {
     }
 }
 
+/// Counts the stream callback's entries and exits, so a stop can tell when the
+/// device has finished with it. The callback only adds to two atomics.
+#[derive(Default)]
+struct CallbackActivity {
+    entered: AtomicU64,
+    exited: AtomicU64,
+}
+
+impl CallbackActivity {
+    /// Runs the callback's work between the two counts.
+    fn track(&self, work: impl FnOnce()) {
+        self.entered.fetch_add(1, Ordering::AcqRel);
+        work();
+        self.exited.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Blocks until no callback has run for `quiet`. Returns `false` if one was
+    /// still running or arriving at `deadline`.
+    fn wait_until_quiet(&self, quiet: Duration, deadline: Instant) -> bool {
+        let mut last_entered = self.entered.load(Ordering::Acquire);
+        let mut quiet_since = Instant::now();
+        loop {
+            std::thread::sleep(QUIET_POLL_INTERVAL);
+            let exited = self.exited.load(Ordering::Acquire);
+            let entered = self.entered.load(Ordering::Acquire);
+            let now = Instant::now();
+            if entered != last_entered || entered != exited {
+                last_entered = entered;
+                quiet_since = now;
+            } else if now.duration_since(quiet_since) >= quiet {
+                return true;
+            }
+            if now >= deadline {
+                return false;
+            }
+        }
+    }
+}
+
+/// A running stream with what a stop needs to release it safely.
+struct ActiveStream {
+    stream: cpal::Stream,
+    activity: Arc<CallbackActivity>,
+    sample_rate: u32,
+}
+
+impl ActiveStream {
+    /// The quiet period for this stream's hardware buffer.
+    fn quiet_period(&self) -> Duration {
+        let buffer = self.stream.buffer_size().map_or(Duration::ZERO, |frames| {
+            Duration::from_secs_f64(f64::from(frames) / f64::from(self.sample_rate.max(1)))
+        });
+        QUIET_PERIOD.max(buffer * QUIET_BUFFERS)
+    }
+
+    /// Stops the stream, waits for its callback to finish, then releases it.
+    ///
+    /// On macOS the audio backend frees the callback before it disposes of the
+    /// audio unit, and a device that disappears during the stop can still call
+    /// it, which crashed the process. A callback that never goes quiet is
+    /// leaked, since leaking it is safe and freeing it is not.
+    fn stop(self) {
+        let quiet = self.quiet_period();
+        let deadline = Instant::now() + quiet + QUIET_TIMEOUT;
+        loop {
+            // A failed pause can leave the device running, so it is tried again.
+            let paused = self.stream.pause();
+            if let Err(error) = &paused {
+                log::warn!("The input stream did not pause: {error}");
+            }
+            if !self.activity.wait_until_quiet(quiet, deadline) {
+                log::error!("The input stream kept running after it was stopped, so it was leaked");
+                std::mem::forget(self.stream);
+                return;
+            }
+            if paused.is_ok() || Instant::now() + quiet >= deadline {
+                return;
+            }
+        }
+    }
+}
+
 /// Handles an error the audio backend reports for a running stream.
 ///
 /// An overload is one late buffer and the stream carries on, so it is only
@@ -217,11 +317,18 @@ fn handle_stream_error(state: &AppState, error: &cpal::Error) {
     state.fail_hardware_stream(error.to_string());
 }
 
-/// Owns the active input stream, if one has been started.
+/// Owns the active input stream, if one has been started. Dropping it stops the
+/// stream and waits for the callback to finish.
 #[derive(Default)]
 pub struct Input {
     /// The running `cpal` stream, kept alive for as long as capture should continue.
-    active_stream: Option<cpal::Stream>,
+    active_stream: Option<ActiveStream>,
+}
+
+impl Drop for Input {
+    fn drop(&mut self) {
+        self.stop();
+    }
 }
 
 impl Input {
@@ -433,7 +540,15 @@ impl Input {
         Ok((device, config, specs))
     }
 
-    /// Binds the device to the analyse SPSC producer.
+    /// Stops the active stream, if there is one, and waits for its callback to finish.
+    fn stop(&mut self) {
+        if let Some(active) = self.active_stream.take() {
+            active.stop();
+        }
+    }
+
+    /// Binds the device to the analyse SPSC producer, after stopping any stream
+    /// already running.
     ///
     /// # Errors
     ///
@@ -456,7 +571,11 @@ impl Input {
             .into());
         }
 
+        self.stop();
+
         let error_state = Arc::clone(state);
+        let activity = Arc::new(CallbackActivity::default());
+        let callback_activity = Arc::clone(&activity);
         let stream_config = config.config();
 
         // Captured once at stream construction. Never touched again inside the callback.
@@ -469,14 +588,20 @@ impl Input {
             // full buffer drops the frame rather than waiting. A dropped
             // analysis frame is invisible to the user, hence the ignored flag.
             move |data: &[f32], _| {
-                let _ = analyse.push(data, hw_channels);
+                callback_activity.track(|| {
+                    let _ = analyse.push(data, hw_channels);
+                });
             },
             move |error| handle_stream_error(&error_state, &error),
             None,
         )?;
 
         stream.play()?;
-        self.active_stream = Some(stream);
+        self.active_stream = Some(ActiveStream {
+            stream,
+            activity,
+            sample_rate: config.sample_rate(),
+        });
 
         Ok(())
     }
@@ -509,6 +634,40 @@ mod tests {
             assert!(!state.keep_running.load(Ordering::Acquire));
             assert!(state.take_hardware_stream_error().is_some());
         }
+    }
+
+    #[test]
+    fn idle_callback_goes_quiet_after_the_quiet_period() {
+        let quiet = Duration::from_millis(30);
+        let began = Instant::now();
+        assert!(CallbackActivity::default().wait_until_quiet(quiet, began + Duration::from_secs(5)));
+        assert!(began.elapsed() >= quiet);
+    }
+
+    // The device can call once more after the stop returned.
+    #[test]
+    fn late_callback_restarts_the_quiet_period() {
+        let activity = Arc::new(CallbackActivity::default());
+        let late = Arc::clone(&activity);
+        let began = Instant::now();
+        let callback = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            late.track(|| {});
+            Instant::now()
+        });
+        let quiet = Duration::from_millis(200);
+        assert!(activity.wait_until_quiet(quiet, began + Duration::from_secs(5)));
+        let finished = Instant::now();
+        let called = callback.join().expect("the callback thread should finish");
+        assert!(finished.duration_since(called) + QUIET_POLL_INTERVAL >= quiet);
+    }
+
+    #[test]
+    fn callback_still_running_is_never_quiet() {
+        let activity = CallbackActivity::default();
+        activity.entered.fetch_add(1, Ordering::AcqRel);
+        let deadline = Instant::now() + Duration::from_millis(60);
+        assert!(!activity.wait_until_quiet(Duration::from_millis(10), deadline));
     }
 
     fn make_ring(capacity: usize) -> (ringbuf::HeapProd<f32>, ringbuf::HeapCons<f32>) {

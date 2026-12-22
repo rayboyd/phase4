@@ -163,7 +163,7 @@ stateDiagram-v2
 
 ## Shutdown Ordering and Timeouts
 
-Input stream drop happens before worker joins. The configured grace periods apply to individual worker joins, not the entire shutdown or the device driver's stream-drop operation. Timed-out workers are logged and detached, not forcibly terminated. The join loop repeatedly unparks the real MIDI connection holder so it can release its connection.
+Input stream drop happens before worker joins. The stream is paused, then released once its callback has been quiet for 100 ms or four hardware buffers, whichever is longer. A callback still running 500 ms after that is leaked and logged, because releasing a stream the device is still calling crashes the process. The configured grace periods apply to individual worker joins, not the entire shutdown or the device driver's stream-drop operation. Timed-out workers are logged and detached, not forcibly terminated. The join loop repeatedly unparks the real MIDI connection holder so it can release its connection.
 
 Output startup errors use the same shutdown path for workers already started. A WebSocket close frame is attempted during graceful shutdown, with up to 500 ms for remaining server tasks before they are aborted. Delivery of a close frame to every client is not guaranteed.
 
