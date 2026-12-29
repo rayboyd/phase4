@@ -2,6 +2,18 @@
 
 All notable changes to Phase4 will be documented in this file.
 
+## 0.0.28
+
+### Bug Fixes
+
+- Keep running through an audio overload ([d9fdbd7](https://github.com/rayboyd/phase4/commit/d9fdbd75cb1b6f1b08067f11ef06acac3e0e5b48))
+- Wait for the callback before releasing the stream ([a5ff751](https://github.com/rayboyd/phase4/commit/a5ff7514f90e438461450291220672f4333c7291))
+- Hold each peak long enough for a 60 Hz reader to see it ([303d4e3](https://github.com/rayboyd/phase4/commit/303d4e3b33cba4250ebde1affebaee6534fe8372))
+
+### Build
+
+- Update every dependency within its current range ([6d56576](https://github.com/rayboyd/phase4/commit/6d565766f01185a27dda0b48324440a6269ccf99))
+
 ## 0.0.27
 
 ### Bug Fixes
