@@ -10,7 +10,8 @@ use serde::Serialize;
 /// One channel's peak and 32 logarithmically spaced frequency bands.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize)]
 pub struct ChannelLevel {
-    /// Peak absolute sample value over the latest analysis chunk, not clamped.
+    /// Highest absolute sample value lately, not clamped. Each peak is held for
+    /// at least 20 ms, so a 60 Hz reader sees every one.
     pub peak: f32,
 
     /// Envelope value per band, low to high frequency. Raw follower output

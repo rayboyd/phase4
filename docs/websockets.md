@@ -49,7 +49,7 @@ Every message is a JSON object containing a `channels` array.
 
 | Field      | Type    | Description                                                        |
 | :--------- | :------ | :----------------------------------------------------------------- |
-| **`peak`** | `float` | Absolute sample peak over the latest analysis chunk, normally `0.0` to `1.0` for hardware input. Not clamped.                    |
+| **`peak`** | `float` | Highest absolute sample lately, each held for at least 20 ms, normally `0.0` to `1.0` for hardware input. Not clamped.                    |
 | **`bins`** | `array` | Exactly 32 non-negative, unnormalised `f32` frequency envelopes, ordered from low to high. Values can exceed `1.0`. |
 
 Phase4 uses `f32` for audio samples, DSP state, peaks, and bins. JSON does not encode a float width, so JavaScript parses these values as `Number`. Copying them into a `Float32Array` recovers the original `f32` values for direct WebGL use.
@@ -58,7 +58,7 @@ After the first mapper publication, messages also carry a top-level `midi` objec
 
 The `channels` array follows the selected hardware channels in ascending order. Its indices are output positions, so selecting hardware channels `1,3` produces array entries `0,1`. Hardware indices and band centre frequencies are not included in the payload. See [configuration](config.md#input-and-output-selection).
 
-Each analysis chunk contains up to approximately 10 ms of audio. Peaks measure that chunk, while bins report the envelope state at its end. The mapper selects the latest chunk rather than accumulating peaks across the whole broadcast interval. A short transient in a skipped chunk may therefore be absent from the broadcast peak.
+Each analysis chunk contains up to approximately 10 ms of audio. Bins report the envelope state at its end. The mapper selects the latest chunk, so a peak is held for at least 20 ms after the chunk it came from. That is longer than one broadcast interval, so a short transient in a skipped chunk still shows in the broadcast peak. While audio keeps arriving a peak is held for less than about 40 ms, or until the next hardware buffer if that is longer.
 
 Frames containing any non-finite peak or bin are rejected before JSON encoding. The server retains the last valid snapshot but does not publish a replacement for each rejected frame. Existing clients receive no update until a valid frame arrives. This output check does not reset the DSP state.
 

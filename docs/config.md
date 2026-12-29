@@ -62,7 +62,7 @@ Calibration flags take precedence over an audio device name. A non-empty channel
 
 Vocoder attack and release values are positive, finite time constants in milliseconds. For a constant rectified target, one time constant moves the envelope approximately 63 percent towards that target. It is not a time to reach the target completely. The highest band centre must be at or below 45 percent of the resolved sample rate.
 
-The vocoder and peak measurement both skip non-finite audio samples without changing channel or frame alignment. Each channel's peak is the largest absolute value among its finite samples in the current chunk, or `0.0` if it has none.
+The vocoder and peak measurement both skip non-finite audio samples without changing channel or frame alignment. Each chunk contributes the largest absolute value among a channel's finite samples, or `0.0` if it has none.
 
 If a filter or envelope calculation produces a non-finite value, the affected band resets to silence and resumes with subsequent finite samples. Other bands retain their state.
 

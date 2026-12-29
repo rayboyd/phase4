@@ -18,7 +18,7 @@ use no_denormals::no_denormals;
 use ringbuf::traits::Consumer;
 use std::sync::{atomic::Ordering, Arc};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use thread_priority::{set_current_thread_priority, ThreadPriority, ThreadPriorityValue};
 use tokio::sync::watch;
 
@@ -27,6 +27,10 @@ const CHUNK_SIZE_MS: u32 = 10;
 
 /// Thread sleep duration (ms) when the ringbuf is empty, avoids busy-waiting.
 const IDLE_SLEEP_MS: u64 = 1;
+
+/// The least time a peak stays in the published payload. Longer than one 60 Hz
+/// frame, so a reader at that rate cannot miss a peak between two reads.
+const PEAK_HOLD: Duration = Duration::from_millis(20);
 
 /// Processor thread priority in the crate's cross-platform 0-99 scale.
 const ANALYSER_THREAD_PRIORITY: u8 = 40;
@@ -48,6 +52,51 @@ fn interleaved_peak(buffer: &[f32], channel: usize, channels: usize) -> f32 {
         i += channels;
     }
     peak
+}
+
+/// Holds one channel's highest peak for at least [`PEAK_HOLD`], and under twice
+/// that while chunks keep arriving.
+///
+/// Readers only see the latest payload, and a chunk can be a few samples long
+/// when the hardware buffer is not a multiple of [`CHUNK_SIZE_MS`]. Time is
+/// measured on the clock rather than in samples, because a large hardware
+/// buffer delivers many milliseconds of audio at once.
+struct PeakHold {
+    /// When the current period began.
+    started: Instant,
+
+    /// The highest peak in the current period.
+    current: f32,
+
+    /// The highest peak in the period before it.
+    previous: f32,
+}
+
+impl PeakHold {
+    fn new(now: Instant) -> Self {
+        Self {
+            started: now,
+            current: 0.0,
+            previous: 0.0,
+        }
+    }
+
+    /// Takes in a chunk's peak and returns the highest one still held.
+    fn update(&mut self, peak: f32, now: Instant) -> f32 {
+        let elapsed = now.saturating_duration_since(self.started);
+        if elapsed >= PEAK_HOLD {
+            // Everything in a period that ended this long ago has been held.
+            self.previous = if elapsed >= PEAK_HOLD * 2 {
+                0.0
+            } else {
+                self.current
+            };
+            self.current = 0.0;
+            self.started = now;
+        }
+        self.current = self.current.max(peak);
+        self.current.max(self.previous)
+    }
 }
 
 /// Internal state for the analyser thread, owns the transfer buffer and DSP state.
@@ -76,6 +125,9 @@ struct State {
     /// One vocoder analyser per channel, same order as `channels`.
     analysers: Vec<VocoderAnalyser>,
 
+    /// One peak hold per channel, same order as `channels`.
+    peak_holds: Vec<PeakHold>,
+
     /// Whether the dropped-mapper warning has been logged. A watch receiver
     /// never comes back once dropped, so this latches, producing one line
     /// instead of one per analysis frame (~100 Hz) and matching the
@@ -94,6 +146,8 @@ impl State {
             .map(|_| VocoderAnalyser::new(specs.sample_rate, vocoder_config))
             .collect();
         let frame_data = RawPayload::new(channels);
+        let now = Instant::now();
+        let peak_holds = (0..channels).map(|_| PeakHold::new(now)).collect();
 
         Self {
             channels,
@@ -102,6 +156,7 @@ impl State {
             frame_data,
             raw_tx,
             analysers,
+            peak_holds,
             mapper_gone_logged: false,
         }
     }
@@ -125,6 +180,7 @@ impl State {
     /// samples of the transfer buffer. `count` must be a frame multiple.
     fn analyse(&mut self, count: usize) {
         let active_buffer = &self.transfer_buffer[..count];
+        let now = Instant::now();
 
         for ch in 0..self.channels {
             let peak = interleaved_peak(active_buffer, ch, self.channels);
@@ -134,7 +190,7 @@ impl State {
 
             // Write directly into the pre-allocated payload.
             let out = &mut self.frame_data.channels[ch];
-            out.peak = peak;
+            out.peak = self.peak_holds[ch].update(peak, now);
             out.bins.copy_from_slice(self.analysers[ch].current_bins());
         }
 
@@ -371,6 +427,60 @@ mod tests {
         assert_eq!(state.pending, 0);
         assert_eq!(rx.borrow().channels[0].peak, 0.5);
         assert_eq!(rx.borrow().channels[1].peak, 0.9);
+    }
+
+    // A 512-sample hardware buffer at 48 kHz splits into 480 and 32 samples.
+    // Readers only see what the second one publishes.
+    #[test]
+    #[allow(clippy::float_cmp)]
+    fn a_peak_survives_the_short_chunk_that_follows_it() {
+        let (mut state, rx) = make_state(2);
+        state.transfer_buffer[..4].copy_from_slice(&[0.9, 0.1, 0.0, 0.0]);
+        state.process(4);
+        state.transfer_buffer[..2].copy_from_slice(&[0.2, 0.3]);
+        state.process(2);
+        let payload = rx.borrow();
+        assert_eq!(payload.channels[0].peak, 0.9);
+        assert_eq!(payload.channels[1].peak, 0.3);
+    }
+
+    // The worst case is a peak that lands as a period ends.
+    #[test]
+    #[allow(clippy::float_cmp)]
+    fn a_peak_is_held_for_a_whole_60_hz_frame_wherever_it_lands() {
+        const FRAME: Duration = Duration::from_nanos(1_000_000_000 / 60);
+        let start = Instant::now();
+        for landed_ms in 0..60 {
+            let mut hold = PeakHold::new(start);
+            for elapsed_ms in 0..200 {
+                let now = start + Duration::from_millis(elapsed_ms);
+                let reading = hold.update(if elapsed_ms == landed_ms { 1.0 } else { 0.1 }, now);
+                if elapsed_ms < landed_ms {
+                    continue;
+                }
+                let age = Duration::from_millis(elapsed_ms - landed_ms);
+                if age <= FRAME {
+                    assert_eq!(reading, 1.0, "lost {age:?} after landing at {landed_ms} ms");
+                } else if age >= PEAK_HOLD * 2 {
+                    assert_eq!(
+                        reading, 0.1,
+                        "still held {age:?} after landing at {landed_ms} ms"
+                    );
+                }
+            }
+        }
+    }
+
+    // Hardware buffers longer than the hold arrive in bursts. A peak from the
+    // last one has been published since, so it must not linger into the next.
+    #[test]
+    #[allow(clippy::float_cmp)]
+    fn a_peak_does_not_outlive_a_long_hardware_buffer() {
+        let start = Instant::now();
+        let mut hold = PeakHold::new(start);
+        assert_eq!(hold.update(1.0, start), 1.0);
+        assert_eq!(hold.update(0.2, start), 1.0);
+        assert_eq!(hold.update(0.2, start + PEAK_HOLD * 2), 0.2);
     }
 
     // The transfer buffer is frame-aligned even at rates where a 10 ms chunk
